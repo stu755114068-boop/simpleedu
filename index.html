@@ -67,6 +67,8 @@
 
   <!-- Lucide Icons -->
   <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+  <!-- Supabase JS v2 -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
   <style>
     :root {
@@ -322,12 +324,37 @@
       appName: 'SIMPLE EDU',
       slogan: 'Learn Smarter. Achieve More.',
       version: '1.0.0',
-      mode: 'demo', // 'demo' | 'live' (Supabase + OpenAI API)
-      supabaseUrl: '',
-      supabaseAnonKey: '',
+      mode: 'live', // tự động lùi về 'demo' nếu chưa dán khóa Supabase
+      supabaseUrl: 'https://izzhiwycohvuspadpdch.supabase.co',
+      supabaseAnonKey: 'sb_publishable_-H-wMZTEkAXDlFbxHCZ0pA_lLq8ni7D',
       openaiEndpoint: '/api/ai',
       storageKey: 'simple_edu_state_v1',
       freeDailyCredits: 25
+    };
+
+    const isSupabaseConfigured = () => {
+      const url = (SIMPLE_EDU_CONFIG.supabaseUrl || '').trim();
+      const key = (SIMPLE_EDU_CONFIG.supabaseAnonKey || '').trim();
+      return (
+        SIMPLE_EDU_CONFIG.mode === 'live' &&
+        url.startsWith('https://') &&
+        !url.includes('DAN_PROJECT_URL') &&
+        key.length > 20 &&
+        !key.includes('DAN_KHOA_CONG_KHAI') &&
+        Boolean(window.supabase && typeof window.supabase.createClient === 'function')
+      );
+    };
+
+    let sb = null;
+    function getSupabaseClient() {
+      if (!isSupabaseConfigured()) return null;
+      if (!sb) {
+        sb = window.supabase.createClient(
+          SIMPLE_EDU_CONFIG.supabaseUrl.trim(),
+          SIMPLE_EDU_CONFIG.supabaseAnonKey.trim()
+        );
+      }
+      return sb;
     };
 
     const NAV_GROUPS = [
@@ -588,9 +615,14 @@
       showToast(AppState.theme === 'dark' ? 'Đã bật giao diện tối (Dark Mode)' : 'Đã bật giao diện sáng (Light Mode)', 'info');
     }
 
+   function getDailyQuota() {
+      return AppState.dailyQuota || SIMPLE_EDU_CONFIG.freeDailyCredits;
+    }
+
     function consumeCredit(cost = 1) {
       if (AppState.plan === 'Premium') return true;
-      if (AppState.creditsUsed + cost > SIMPLE_EDU_CONFIG.freeDailyCredits) {
+      const quota = getDailyQuota();
+      if (AppState.creditsUsed + cost > quota) {
         showToast('Bạn đã hết lượt AI miễn phí hôm nay. Hãy nâng cấp Premium!', 'warning');
         navigate('account');
         return false;
@@ -598,6 +630,18 @@
       AppState.creditsUsed += cost;
       saveState();
       updateSidebarCredits();
+
+      // Đồng bộ tạm sang bảng profiles nếu đã đăng nhập (dành cho bản thử nghiệm)
+      const client = getSupabaseClient();
+      if (client && AppState.user.loggedIn && AppState.user.id) {
+        client
+          .from('profiles')
+          .update({ daily_used: AppState.creditsUsed })
+          .eq('id', AppState.user.id)
+          .then(({ error }) => {
+            if (error) console.warn('Không thể cập nhật daily_used:', error.message);
+          });
+      }
       return true;
     }
 
@@ -609,9 +653,10 @@
         bar.style.width = '100%';
         txt.textContent = 'Không giới hạn';
       } else {
-        const pct = Math.min(100, Math.round((AppState.creditsUsed / SIMPLE_EDU_CONFIG.freeDailyCredits) * 100));
+        const quota = getDailyQuota();
+        const pct = Math.min(100, Math.round((AppState.creditsUsed / quota) * 100));
         bar.style.width = pct + '%';
-        txt.textContent = `${AppState.creditsUsed}/${SIMPLE_EDU_CONFIG.freeDailyCredits} lượt`;
+        txt.textContent = `${AppState.creditsUsed}/${quota} lượt`;
       }
     }
 
@@ -1070,40 +1115,274 @@
     /* =======================================================
        7. VIEW 2: AUTHENTICATION
        ======================================================= */
-    let authTab = 'login';
+   let authTab = 'login'; // 'login' | 'register' | 'forgot'
     let showPassword = false;
+    let authLoading = false;
+    let authError = '';
+    let authNotice = '';
+    let isRecoveryFlow = false;
+    const authDraft = { name: '', email: '', password: '', grade: 'Lớp 12' };
 
-    function handleAuthSubmit(e) {
+    function getAuthRedirectUrl() {
+      return window.location.origin + window.location.pathname;
+    }
+
+    function syncAuthDraft() {
+      const n = document.getElementById('auth-name');
+      const em = document.getElementById('auth-email');
+      const pw = document.getElementById('auth-password');
+      const gr = document.getElementById('auth-grade');
+      if (n) authDraft.name = n.value;
+      if (em) authDraft.email = em.value;
+      if (pw) authDraft.password = pw.value;
+      if (gr) authDraft.grade = gr.value;
+    }
+
+    function switchAuthTab(tab) {
+      syncAuthDraft();
+      authTab = tab;
+      authError = '';
+      authNotice = '';
+      renderApp();
+    }
+
+    function toggleAuthPassword() {
+      syncAuthDraft();
+      showPassword = !showPassword;
+      renderApp();
+    }
+
+    function translateAuthError(message) {
+      const m = String(message || '').toLowerCase();
+      if (m.includes('invalid login credentials')) return 'Email hoặc mật khẩu chưa chính xác.';
+      if (m.includes('email not confirmed')) return 'Email chưa được xác nhận. Hãy kiểm tra hộp thư (kể cả mục Thư rác).';
+      if (m.includes('user already registered')) return 'Email này đã được đăng ký. Hãy chuyển sang tab Đăng nhập.';
+      if (m.includes('password should be at least')) return 'Mật khẩu cần tối thiểu 6 ký tự.';
+      if (m.includes('rate limit') || m.includes('too many requests')) return 'Bạn thao tác quá nhanh. Vui lòng chờ vài phút rồi thử lại.';
+      if (m.includes('provider is not enabled') || m.includes('unsupported provider')) return 'Đăng nhập Google chưa được bật trong Supabase Authentication.';
+      return message || 'Đã xảy ra lỗi xác thực. Vui lòng thử lại.';
+    }
+
+    function resetGuestUserState() {
+      AppState.user = {
+        loggedIn: false,
+        id: null,
+        name: 'Học viên Khách',
+        email: '',
+        grade: 'Lớp 12',
+        school: '',
+        bio: ''
+      };
+      AppState.plan = 'Free';
+      AppState.creditsUsed = 0;
+      AppState.dailyQuota = SIMPLE_EDU_CONFIG.freeDailyCredits;
+      saveState();
+    }
+
+    async function applySupabaseSession(session) {
+      const client = getSupabaseClient();
+      if (!client || !session?.user) return;
+      const u = session.user;
+      const meta = u.user_metadata || {};
+
+      AppState.user = {
+        ...AppState.user,
+        loggedIn: true,
+        id: u.id,
+        email: u.email || '',
+        name: meta.full_name || (u.email ? u.email.split('@')[0] : 'Học viên'),
+        grade: meta.grade || 'Lớp 12',
+        school: meta.school || ''
+      };
+
+      const { data: profile, error } = await client
+        .from('profiles')
+        .select('full_name, grade, plan, daily_quota, daily_used')
+        .eq('id', u.id)
+        .maybeSingle();
+
+      if (!error && profile) {
+        if (profile.full_name) AppState.user.name = profile.full_name;
+        if (profile.grade) AppState.user.grade = profile.grade;
+        AppState.plan = String(profile.plan || 'free').toLowerCase() === 'premium' ? 'Premium' : 'Free';
+        AppState.dailyQuota = Number(profile.daily_quota || SIMPLE_EDU_CONFIG.freeDailyCredits);
+        AppState.creditsUsed = Number(profile.daily_used || 0);
+      }
+
+      saveState();
+    }
+
+    async function handleAuthSubmit(e) {
       e.preventDefault();
-      const email = (document.getElementById('auth-email')?.value || '').trim();
-      const pwd = (document.getElementById('auth-password')?.value || '').trim();
-      const name = (document.getElementById('auth-name')?.value || 'Nguyễn Minh Anh').trim();
+      syncAuthDraft();
+      authError = '';
+      authNotice = '';
+
+      const email = (authDraft.email || '').trim();
+      const pwd = authDraft.password || '';
+      const name = (authDraft.name || '').trim();
+      const grade = authDraft.grade || 'Lớp 12';
+
       if (!email || !email.includes('@')) {
-        showToast('Vui lòng nhập địa chỉ email hợp lệ!', 'error');
+        authError = 'Vui lòng nhập địa chỉ email hợp lệ.';
+        renderApp();
         return;
       }
-      if (pwd.length < 6) {
+
+      if (authTab !== 'forgot' && pwd.length < 6) {
+        authError = 'Mật khẩu cần tối thiểu 6 ký tự.';
+        renderApp();
+        return;
+      }
+
+      if (authTab === 'register' && name.length < 2) {
+        authError = 'Vui lòng nhập họ và tên của bạn.';
+        renderApp();
+        return;
+      }
+
+      const client = getSupabaseClient();
+      if (!client) {
+        if (authTab === 'forgot') {
+          authNotice = 'Chế độ Demo: hãy dán khóa Supabase để gửi email đặt lại mật khẩu thật.';
+          renderApp();
+          return;
+        }
+        AppState.user.loggedIn = true;
+        AppState.user.email = email;
+        if (authTab === 'register') {
+          AppState.user.name = name;
+          AppState.user.grade = grade;
+        }
+        saveState();
+        showToast(authTab === 'login' ? 'Đăng nhập thành công (Demo)!' : 'Tạo tài khoản thành công (Demo)!', 'success');
+        navigate('dashboard');
+        return;
+      }
+
+      authLoading = true;
+      renderApp();
+
+      try {
+        if (authTab === 'login') {
+          const { data, error } = await client.auth.signInWithPassword({ email, password: pwd });
+          if (error) {
+            authError = translateAuthError(error.message);
+          } else {
+            await applySupabaseSession(data.session);
+            authDraft.password = '';
+            showToast('Đăng nhập thành công!', 'success');
+            navigate('dashboard');
+            return;
+          }
+        } else if (authTab === 'register') {
+          const { data, error } = await client.auth.signUp({
+            email,
+            password: pwd,
+            options: {
+              data: { full_name: name, grade },
+              emailRedirectTo: getAuthRedirectUrl()
+            }
+          });
+          if (error) {
+            authError = translateAuthError(error.message);
+          } else if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+            authError = 'Email này có thể đã được đăng ký trước đó. Hãy thử Đăng nhập hoặc Quên mật khẩu.';
+          } else if (data.session) {
+            await applySupabaseSession(data.session);
+            authDraft.password = '';
+            showToast('Tạo tài khoản thành công!', 'success');
+            navigate('dashboard');
+            return;
+          } else {
+            authNotice = `Đăng ký thành công! Hãy mở email ${email} (kiểm tra cả mục Thư rác) và bấm liên kết xác nhận để đăng nhập.`;
+            showToast('Vui lòng kiểm tra email để xác nhận tài khoản!', 'info');
+          }
+        } else {
+          const { error } = await client.auth.resetPasswordForEmail(email, {
+            redirectTo: getAuthRedirectUrl()
+          });
+          if (error) authError = translateAuthError(error.message);
+          else {
+            authNotice = `Đã gửi liên kết đặt lại mật khẩu đến ${email}. Hãy kiểm tra hộp thư của bạn.`;
+            showToast('Đã gửi email khôi phục mật khẩu!', 'success');
+          }
+        }
+      } catch (err) {
+        authError = 'Không thể kết nối máy chủ xác thực. Vui lòng thử lại.';
+      } finally {
+        authLoading = false;
+        renderApp();
+      }
+    }
+
+    async function handleGoogleSignIn() {
+      const client = getSupabaseClient();
+      if (!client) {
+        AppState.user.loggedIn = true;
+        AppState.user.name = 'Nguyễn Minh Anh';
+        AppState.user.email = 'minhanh@gmail.com';
+        saveState();
+        showToast('Đã đăng nhập nhanh với Google (Demo)', 'success');
+        navigate('dashboard');
+        return;
+      }
+      const { error } = await client.auth.signInWithOAuth({
+        provider: 'google',
+        options: { redirectTo: getAuthRedirectUrl() }
+      });
+      if (error) showToast(translateAuthError(error.message), 'error');
+    }
+
+    async function handleLogout() {
+      const client = getSupabaseClient();
+      if (client) {
+        const { error } = await client.auth.signOut();
+        if (error) {
+          showToast('Không thể đăng xuất: ' + error.message, 'error');
+          return;
+        }
+      }
+      resetGuestUserState();
+      showToast('Đã đăng xuất!', 'info');
+      navigate('landing');
+    }
+
+    function openResetPasswordModal() {
+      openGlobalModal('Đặt mật khẩu mới', `
+        <form onsubmit="submitNewPassword(event)" class="space-y-3">
+          <p class="text-xs text-slate-500 dark:text-slate-400">Nhập mật khẩu mới cho tài khoản <strong>${escapeHtml(AppState.user.email)}</strong> (tối thiểu 6 ký tự).</p>
+          <input id="recovery-new-pwd" type="password" minlength="6" required placeholder="Mật khẩu mới" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 outline-none focus:border-indigo-500 text-sm" />
+          <button type="submit" class="w-full py-2.5 rounded-xl grad-bg text-white font-semibold text-sm">Lưu mật khẩu mới</button>
+        </form>
+      `);
+    }
+
+    async function submitNewPassword(e) {
+      e.preventDefault();
+      const newPwd = (document.getElementById('recovery-new-pwd')?.value || '');
+      if (newPwd.length < 6) {
         showToast('Mật khẩu cần tối thiểu 6 ký tự!', 'error');
         return;
       }
-      AppState.user.loggedIn = true;
-      AppState.user.email = email;
-      if (authTab === 'register') AppState.user.name = name || 'Học viên mới';
-      saveState();
-      showToast(authTab === 'login' ? 'Đăng nhập thành công!' : 'Tạo tài khoản thành công!', 'success');
-      navigate('dashboard');
-    }
-
-    function googleDemoSignIn() {
-      AppState.user.loggedIn = true;
-      AppState.user.name = 'Nguyễn Minh Anh';
-      AppState.user.email = 'minhanh@gmail.com';
-      saveState();
-      showToast('Đã đăng nhập nhanh với tài khoản Google (Demo)', 'success');
+      const client = getSupabaseClient();
+      if (!client) {
+        closeGlobalModal();
+        return;
+      }
+      const { error } = await client.auth.updateUser({ password: newPwd });
+      if (error) {
+        showToast(translateAuthError(error.message), 'error');
+        return;
+      }
+      isRecoveryFlow = false;
+      closeGlobalModal();
+      showToast('Đã cập nhật mật khẩu mới thành công!', 'success');
       navigate('dashboard');
     }
 
     function renderAuthPage() {
+      const liveMode = isSupabaseConfigured();
       return `
         <div class="min-h-screen flex items-center justify-center p-4 sm:p-6">
           <div class="w-full max-w-4xl grid md:grid-cols-2 glass-card rounded-3xl overflow-hidden shadow-2xl animate-slide-up">
@@ -1112,11 +1391,11 @@
               <div>${getBrandLogo('sm').replace('text-slate-900 dark:text-white', 'text-white')}</div>
               <div class="space-y-4 relative z-10">
                 <h2 class="font-display font-extrabold text-3xl leading-tight">Bứt phá điểm số cùng trợ lý học tập AI</h2>
-                <p class="text-sm text-indigo-100 leading-relaxed">Lưu trữ lịch sử giải bài, đồng bộ Flashcards và cá nhân hóa lộ trình ôn thi THPT / Đại học.</p>
+                <p class="text-sm text-indigo-100 leading-relaxed">Tạo tài khoản miễn phí để lưu hồ sơ lớp học, theo dõi lượt AI và sẵn sàng đồng bộ trên nhiều thiết bị.</p>
                 <div class="space-y-2.5 pt-2 text-sm text-indigo-50">
                   <div class="flex items-center gap-2"><i data-lucide="check-circle-2" class="w-4 h-4"></i> 18 công cụ AI chuyên biệt</div>
                   <div class="flex items-center gap-2"><i data-lucide="check-circle-2" class="w-4 h-4"></i> Giao diện chuẩn Astra AI + ChatGPT</div>
-                  <div class="flex items-center gap-2"><i data-lucide="check-circle-2" class="w-4 h-4"></i> Sẵn sàng kết nối Supabase & OpenAI API</div>
+                  <div class="flex items-center gap-2"><i data-lucide="shield-check" class="w-4 h-4"></i> ${liveMode ? 'Xác thực thật qua Supabase Auth' : 'Chế độ Demo (chưa dán khóa Supabase)'}</div>
                 </div>
               </div>
               <button onclick="navigate('landing')" class="inline-flex items-center gap-1.5 text-xs font-semibold text-white/90 hover:text-white">
@@ -1126,44 +1405,63 @@
 
             <!-- Right Form Panel -->
             <div class="p-6 sm:p-8 flex flex-col justify-center">
-              <div class="md:hidden mb-6 flex justify-between items-center">
+              <div class="md:hidden mb-5 flex justify-between items-center">
                 ${getBrandLogo('sm')}
                 <button onclick="navigate('landing')" class="text-xs text-slate-400 hover:text-indigo-400">Trang chủ</button>
               </div>
-              <div class="flex p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 mb-6">
-                <button onclick="authTab='login'; renderApp()" class="flex-1 py-2 rounded-lg text-sm font-semibold transition ${authTab === 'login' ? 'bg-white dark:bg-slate-900 shadow text-indigo-600 dark:text-indigo-300' : 'text-slate-500'}">Đăng nhập</button>
-                <button onclick="authTab='register'; renderApp()" class="flex-1 py-2 rounded-lg text-sm font-semibold transition ${authTab === 'register' ? 'bg-white dark:bg-slate-900 shadow text-indigo-600 dark:text-indigo-300' : 'text-slate-500'}">Đăng ký</button>
+              <div class="flex p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 mb-5">
+                <button type="button" onclick="switchAuthTab('login')" class="flex-1 py-2 rounded-lg text-sm font-semibold transition ${authTab === 'login' ? 'bg-white dark:bg-slate-900 shadow text-indigo-600 dark:text-indigo-300' : 'text-slate-500'}">Đăng nhập</button>
+                <button type="button" onclick="switchAuthTab('register')" class="flex-1 py-2 rounded-lg text-sm font-semibold transition ${authTab === 'register' ? 'bg-white dark:bg-slate-900 shadow text-indigo-600 dark:text-indigo-300' : 'text-slate-500'}">Đăng ký</button>
               </div>
+
+              ${authError ? `<div class="mb-4 p-3 rounded-xl bg-rose-500/12 border border-rose-500/30 text-rose-500 dark:text-rose-300 text-xs leading-relaxed">${escapeHtml(authError)}</div>` : ''}
+              ${authNotice ? `<div class="mb-4 p-3 rounded-xl bg-emerald-500/12 border border-emerald-500/30 text-emerald-600 dark:text-emerald-300 text-xs leading-relaxed">${escapeHtml(authNotice)}</div>` : ''}
+
               <form onsubmit="handleAuthSubmit(event)" class="space-y-4">
                 ${authTab === 'register' ? `
                   <div>
                     <label class="text-xs font-semibold text-slate-500 dark:text-slate-400 block mb-1.5">Họ và tên</label>
-                    <input id="auth-name" type="text" placeholder="Ví dụ: Trần Gia Huy" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 outline-none focus:border-indigo-500 text-sm" />
+                    <input id="auth-name" type="text" value="${escapeHtml(authDraft.name)}" placeholder="Ví dụ: Trần Gia Huy" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 outline-none focus:border-indigo-500 text-sm" />
+                  </div>
+                  <div>
+                    <label class="text-xs font-semibold text-slate-500 dark:text-slate-400 block mb-1.5">Trình độ lớp học</label>
+                    <select id="auth-grade" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 outline-none focus:border-indigo-500 text-sm">
+                      ${['Lớp 6','Lớp 7','Lớp 8','Lớp 9','Lớp 10','Lớp 11','Lớp 12','Đại học'].map(g => `<option ${authDraft.grade===g?'selected':''}>${g}</option>`).join('')}
+                    </select>
                   </div>
                 ` : ''}
                 <div>
                   <label class="text-xs font-semibold text-slate-500 dark:text-slate-400 block mb-1.5">Email</label>
-                  <input id="auth-email" type="email" value="minhanh@simpleedu.vn" placeholder="ban@email.com" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 outline-none focus:border-indigo-500 text-sm" />
+                  <input id="auth-email" type="email" value="${escapeHtml(authDraft.email)}" placeholder="ban@email.com" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 outline-none focus:border-indigo-500 text-sm" />
                 </div>
-                <div>
-                  <label class="text-xs font-semibold text-slate-500 dark:text-slate-400 block mb-1.5">Mật khẩu</label>
-                  <div class="relative">
-                    <input id="auth-password" type="${showPassword ? 'text' : 'password'}" value="12345678" placeholder="Tối thiểu 6 ký tự" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 outline-none focus:border-indigo-500 text-sm pr-10" />
-                    <button type="button" onclick="showPassword=!showPassword; renderApp()" class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-indigo-400">
-                      <i data-lucide="${showPassword ? 'eye-off' : 'eye'}" class="w-4 h-4"></i>
-                    </button>
+                ${authTab !== 'forgot' ? `
+                  <div>
+                    <div class="flex items-center justify-between mb-1.5">
+                      <label class="text-xs font-semibold text-slate-500 dark:text-slate-400">Mật khẩu</label>
+                      ${authTab === 'login' ? `<button type="button" onclick="switchAuthTab('forgot')" class="text-[11px] text-indigo-400 hover:underline">Quên mật khẩu?</button>` : ''}
+                    </div>
+                    <div class="relative">
+                      <input id="auth-password" type="${showPassword ? 'text' : 'password'}" value="${escapeHtml(authDraft.password)}" placeholder="Tối thiểu 6 ký tự" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 outline-none focus:border-indigo-500 text-sm pr-10" />
+                      <button type="button" onclick="toggleAuthPassword()" class="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-indigo-400">
+                        <i data-lucide="${showPassword ? 'eye-off' : 'eye'}" class="w-4 h-4"></i>
+                      </button>
+                    </div>
                   </div>
-                </div>
-                <button type="submit" class="w-full py-3 rounded-xl grad-bg text-white font-semibold text-sm shadow-lg shadow-indigo-500/25 hover:opacity-95 transition">
-                  ${authTab === 'login' ? 'Đăng nhập vào SIMPLE EDU' : 'Tạo tài khoản miễn phí'}
+                ` : ''}
+                <button type="submit" ${authLoading ? 'disabled' : ''} class="w-full py-3 rounded-xl grad-bg text-white font-semibold text-sm shadow-lg shadow-indigo-500/25 hover:opacity-95 transition disabled:opacity-60">
+                  ${authLoading ? 'Đang xử lý...' : (authTab === 'login' ? 'Đăng nhập vào SIMPLE EDU' : (authTab === 'register' ? 'Tạo tài khoản miễn phí' : 'Gửi email đặt lại mật khẩu'))}
                 </button>
+                ${authTab === 'forgot' ? `
+                  <button type="button" onclick="switchAuthTab('login')" class="w-full py-2 text-xs text-slate-400 hover:text-indigo-400">← Quay lại đăng nhập</button>
+                ` : ''}
               </form>
+
               <div class="relative my-5 text-center">
                 <div class="absolute inset-0 flex items-center"><div class="w-full border-t border-slate-200 dark:border-slate-700"></div></div>
                 <span class="relative px-3 text-[11px] bg-white dark:bg-[#141e34] text-slate-400">HOẶC</span>
               </div>
-              <button onclick="googleDemoSignIn()" class="w-full py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-semibold flex items-center justify-center gap-2 transition">
-                <i data-lucide="chrome" class="w-4 h-4 text-indigo-400"></i> Tiếp tục với Google (Demo)
+              <button type="button" onclick="handleGoogleSignIn()" class="w-full py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-semibold flex items-center justify-center gap-2 transition">
+                <i data-lucide="chrome" class="w-4 h-4 text-indigo-400"></i> ${liveMode ? 'Tiếp tục với Google' : 'Tiếp tục với Google (Demo)'}
               </button>
             </div>
           </div>
@@ -1177,8 +1475,8 @@
     function renderAppShell(contentHtml) {
       const currentTool = ALL_TOOLS.find(t => t.id === AppState.route) || ALL_TOOLS[0];
       const unreadCount = AppState.notifications.filter(n => !n.read).length;
-      const creditPct = AppState.plan === 'Premium' ? 100 : Math.min(100, Math.round((AppState.creditsUsed / SIMPLE_EDU_CONFIG.freeDailyCredits) * 100));
-
+      const dailyQuota = getDailyQuota();
+      const creditPct = AppState.plan === 'Premium' ? 100 : Math.min(100, Math.round((AppState.creditsUsed / dailyQuota) * 100));
       return `
         <div class="min-h-screen flex">
           <!-- Mobile Drawer Backdrop -->
@@ -1223,22 +1521,21 @@
                 <div class="rounded-xl p-3 bg-indigo-500/10 border border-indigo-500/20">
                   <div class="flex items-center justify-between text-xs mb-1.5">
                     <span class="font-bold ${AppState.plan === 'Premium' ? 'text-amber-400' : 'text-indigo-500 dark:text-indigo-300'}">${AppState.plan === 'Premium' ? '★ Premium' : 'Gói Free'}</span>
-                    <span id="sidebar-credit-text" class="text-[11px] text-slate-500 dark:text-slate-400">${AppState.plan === 'Premium' ? 'Không giới hạn' : `${AppState.creditsUsed}/${SIMPLE_EDU_CONFIG.freeDailyCredits} lượt`}</span>
-                  </div>
+<span id="sidebar-credit-text" class="text-[11px] text-slate-500 dark:text-slate-400">${AppState.plan === 'Premium' ? 'Không giới hạn' : `${AppState.creditsUsed}/${dailyQuota} lượt`}</span>                  </div>
                   <div class="h-1.5 rounded-full bg-slate-300/60 dark:bg-slate-700 overflow-hidden">
                     <div id="sidebar-credit-bar" class="h-full grad-bg rounded-full transition-all" style="width:${creditPct}%"></div>
                   </div>
                 </div>
               ` : ''}
-              <div class="flex items-center gap-2 ${AppState.sidebarCollapsed ? 'justify-center flex-col' : 'justify-between'}">
-                <button onclick="navigate('account')" class="flex items-center gap-2.5 min-w-0 text-left">
+            <div class="flex items-center gap-2 ${AppState.sidebarCollapsed ? 'justify-center flex-col' : 'justify-between'}">
+                <button onclick="navigate('${AppState.user.loggedIn ? 'account' : 'auth'}')" class="flex items-center gap-2.5 min-w-0 text-left">
                   <div class="w-8 h-8 rounded-full grad-bg text-white flex items-center justify-center font-bold text-xs shrink-0">
-                    ${AppState.user.name.split(' ').pop().charAt(0).toUpperCase()}
+                    ${((AppState.user.name || 'H').trim().split(/\s+/).pop() || 'H').charAt(0).toUpperCase()}
                   </div>
                   ${AppState.sidebarCollapsed ? '' : `
                     <div class="min-w-0">
-                      <div class="text-xs font-bold truncate">${escapeHtml(AppState.user.name)}</div>
-                      <div class="text-[10px] text-slate-400 truncate">${escapeHtml(AppState.user.grade)}</div>
+                      <div class="text-xs font-bold truncate">${escapeHtml(AppState.user.name || 'Học viên Khách')}</div>
+                      <div class="text-[10px] text-slate-400 truncate">${AppState.user.loggedIn ? escapeHtml(AppState.user.grade) : 'Chưa đăng nhập'}</div>
                     </div>
                   `}
                 </button>
@@ -1246,9 +1543,15 @@
                   <button onclick="navigate('landing')" title="Về trang chủ" class="p-1.5 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-400">
                     <i data-lucide="home" class="w-4 h-4"></i>
                   </button>
-                  <button onclick="AppState.user.loggedIn=false; saveState(); showToast('Đã đăng xuất','info'); navigate('landing')" title="Đăng xuất" class="p-1.5 rounded-lg hover:bg-rose-500/15 hover:text-rose-400 text-slate-400">
-                    <i data-lucide="log-out" class="w-4 h-4"></i>
-                  </button>
+                  ${AppState.user.loggedIn ? `
+                    <button onclick="handleLogout()" title="Đăng xuất" class="p-1.5 rounded-lg hover:bg-rose-500/15 hover:text-rose-400 text-slate-400">
+                      <i data-lucide="log-out" class="w-4 h-4"></i>
+                    </button>
+                  ` : `
+                    <button onclick="navigate('auth')" title="Đăng nhập / Đăng ký" class="p-1.5 rounded-lg hover:bg-indigo-500/15 hover:text-indigo-400 text-slate-400">
+                      <i data-lucide="log-in" class="w-4 h-4"></i>
+                    </button>
+                  `}
                 </div>
               </div>
             </div>
@@ -2645,12 +2948,16 @@
     /* =======================================================
        24. VIEW 18: TÀI KHOẢN & PREMIUM
        ======================================================= */
-    let accTab = 'plan';
+   let accTab = 'plan';
 
     function openUpgradeDemo() {
+      if (isSupabaseConfigured()) {
+        showToast('Ở chế độ Supabase thật, việc nâng cấp Premium cần xử lý thanh toán ở backend.', 'warning');
+        return;
+      }
       AppState.plan = AppState.plan === 'Premium' ? 'Free' : 'Premium';
       if (AppState.plan === 'Premium') {
-        AppState.invoices.unshift({ id: 'INV-' + Date.now().toString().slice(-4), date: '22/12/2026', plan: 'Gói Premium', amount: '99.000đ', status: 'Đã thanh toán' });
+        AppState.invoices.unshift({ id: 'INV-' + Date.now().toString().slice(-4), date: new Date().toLocaleDateString('vi-VN'), plan: 'Gói Premium', amount: '99.000đ', status: 'Đã thanh toán' });
         showToast('Chúc mừng! Bạn đã kích hoạt gói Premium (Demo)!', 'success');
       } else {
         showToast('Đã chuyển về gói Free (Demo)', 'info');
@@ -2659,35 +2966,82 @@
       renderApp();
     }
 
+    async function saveAccountProfile(e) {
+      e.preventDefault();
+      const name = (document.getElementById('acc-name')?.value || '').trim();
+      const grade = document.getElementById('acc-grade')?.value || 'Lớp 12';
+      const school = (document.getElementById('acc-school')?.value || '').trim();
+      if (!name) {
+        showToast('Họ và tên không được để trống!', 'error');
+        return;
+      }
+      AppState.user.name = name;
+      AppState.user.grade = grade;
+      AppState.user.school = school;
+      saveState();
+
+      const client = getSupabaseClient();
+      if (client && AppState.user.loggedIn && AppState.user.id) {
+        const [{ error: pErr }, { error: uErr }] = await Promise.all([
+          client.from('profiles').update({ full_name: name, grade }).eq('id', AppState.user.id),
+          client.auth.updateUser({ data: { full_name: name, grade, school } })
+        ]);
+        if (pErr || uErr) {
+          showToast('Lỗi đồng bộ hồ sơ: ' + (pErr?.message || uErr?.message), 'error');
+          return;
+        }
+        showToast('Đã lưu hồ sơ lên Supabase!', 'success');
+      } else {
+        showToast('Đã lưu hồ sơ trên thiết bị!', 'success');
+      }
+      renderApp();
+    }
+
     function viewAccount() {
+      const liveMode = isSupabaseConfigured();
       return `
         <div class="space-y-5">
           <div class="flex flex-wrap gap-2">
             ${[{k:'profile',l:'Hồ sơ cá nhân'},{k:'plan',l:'Gói dịch vụ & Premium'},{k:'settings',l:'Tích hợp Backend & Cài đặt'}].map(t => `<button onclick="accTab='${t.k}'; renderApp()" class="px-4 py-2 rounded-xl text-xs font-semibold ${accTab===t.k?'grad-bg text-white':'glass-card'}">${t.l}</button>`).join('')}
           </div>
-          ${accTab === 'profile' ? `
-            <div class="glass-card rounded-2xl p-6 max-w-xl space-y-4">
-              <div><label class="text-xs font-semibold text-slate-400 block mb-1">Họ và tên</label><input value="${escapeHtml(AppState.user.name)}" onchange="AppState.user.name=this.value; saveState(); showToast('Đã lưu hồ sơ','success')" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none" /></div>
-              <div><label class="text-xs font-semibold text-slate-400 block mb-1">Email</label><input value="${escapeHtml(AppState.user.email)}" disabled class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100/60 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm opacity-70" /></div>
-              <div><label class="text-xs font-semibold text-slate-400 block mb-1">Trường học</label><input value="${escapeHtml(AppState.user.school)}" onchange="AppState.user.school=this.value; saveState(); showToast('Đã cập nhật','success')" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none" /></div>
+          ${accTab === 'profile' ? (!AppState.user.loggedIn ? `
+            <div class="glass-card rounded-2xl p-6 max-w-xl space-y-3">
+              <div class="font-bold text-base">Bạn đang dùng chế độ Khách</div>
+              <p class="text-xs text-slate-400">Đăng nhập hoặc tạo tài khoản miễn phí để lưu hồ sơ và gói dịch vụ riêng của bạn.</p>
+              <button onclick="navigate('auth')" class="px-5 py-2.5 rounded-xl grad-bg text-white text-sm font-semibold">Đăng nhập / Đăng ký</button>
             </div>
-          ` : ''}
+          ` : `
+            <form onsubmit="saveAccountProfile(event)" class="glass-card rounded-2xl p-6 max-w-xl space-y-4">
+              <div><label class="text-xs font-semibold text-slate-400 block mb-1">Họ và tên</label><input id="acc-name" value="${escapeHtml(AppState.user.name)}" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none" /></div>
+              <div><label class="text-xs font-semibold text-slate-400 block mb-1">Email</label><input value="${escapeHtml(AppState.user.email)}" disabled class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100/60 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm opacity-70" /></div>
+              <div><label class="text-xs font-semibold text-slate-400 block mb-1">Lớp học</label>
+                <select id="acc-grade" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none">
+                  ${['Lớp 6','Lớp 7','Lớp 8','Lớp 9','Lớp 10','Lớp 11','Lớp 12','Đại học'].map(g => `<option ${AppState.user.grade===g?'selected':''}>${g}</option>`).join('')}
+                </select>
+              </div>
+              <div><label class="text-xs font-semibold text-slate-400 block mb-1">Trường học</label><input id="acc-school" value="${escapeHtml(AppState.user.school || '')}" placeholder="Nhập tên trường..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm outline-none" /></div>
+              <div class="flex flex-wrap gap-3 pt-1">
+                <button type="submit" class="px-5 py-2.5 rounded-xl grad-bg text-white text-sm font-semibold">Lưu thay đổi</button>
+                <button type="button" onclick="handleLogout()" class="px-5 py-2.5 rounded-xl bg-rose-500/15 text-rose-400 text-sm font-semibold">Đăng xuất</button>
+              </div>
+            </form>
+          `) : ''}
           ${accTab === 'plan' ? `
             <div class="glass-card rounded-3xl p-6 sm:p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-indigo-500/30">
               <div>
                 <div class="text-xs font-bold uppercase text-indigo-400">Gói hiện tại</div>
-                <div class="font-display font-extrabold text-3xl mt-1">${AppState.plan === 'Premium' ? '★ Premium (Không giới hạn)' : 'Gói Free (25 lượt/ngày)'}</div>
-                <p class="text-xs text-slate-400 mt-1">Chế độ Demo cho phép bạn bật/tắt ngay trạng thái Premium để trải nghiệm.</p>
+                <div class="font-display font-extrabold text-3xl mt-1">${AppState.plan === 'Premium' ? '★ Premium (Không giới hạn)' : `Gói Free (${getDailyQuota()} lượt/ngày)`}</div>
+                <p class="text-xs text-slate-400 mt-1">${liveMode ? 'Dữ liệu gói dịch vụ đang được đồng bộ từ bảng profiles trên Supabase.' : 'Chế độ Demo cho phép bạn bật/tắt ngay trạng thái Premium để trải nghiệm.'}</p>
               </div>
               <button onclick="openUpgradeDemo()" class="px-6 py-3 rounded-2xl grad-bg text-white font-semibold text-sm shadow-lg shadow-indigo-500/25 shrink-0">
-                ${AppState.plan === 'Premium' ? 'Chuyển về Free' : 'Kích hoạt Premium (Demo)'}
+                ${AppState.plan === 'Premium' ? 'Chuyển về Free' : (liveMode ? 'Thông tin nâng cấp' : 'Kích hoạt Premium (Demo)')}
               </button>
             </div>
           ` : ''}
           ${accTab === 'settings' ? `
             <div class="glass-card rounded-2xl p-6 max-w-2xl space-y-4">
-              <div class="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-xs leading-relaxed">
-                <strong>Trạng thái tích hợp:</strong> Đang chạy ở chế độ <code>demo</code>. Kiến trúc <code>SIMPLE_EDU_CONFIG</code> đã sẵn sàng gắn <strong>Supabase</strong> (Auth + PostgreSQL) và <strong>OpenAI API</strong> cho giai đoạn tiếp theo.
+              <div class="p-4 rounded-xl border text-xs leading-relaxed ${liveMode ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-600 dark:text-emerald-300' : 'bg-amber-500/10 border-amber-500/25 text-amber-600 dark:text-amber-300'}">
+                <strong>Trạng thái Supabase Auth:</strong> ${liveMode ? 'Đã kết nối thật. Tài khoản và hồ sơ (tên, lớp, trường) đã đồng bộ đám mây.' : 'Chưa điền khóa Supabase trong SIMPLE_EDU_CONFIG — đang chạy chế độ Demo cục bộ.'}
               </div>
               <div class="flex flex-wrap gap-3">
                 <button onclick="toggleTheme()" class="px-4 py-2.5 rounded-xl bg-slate-200/70 dark:bg-slate-800 text-xs font-semibold">Đổi giao diện Sáng / Tối</button>
@@ -2705,15 +3059,81 @@
     }
 
     /* =======================================================
-       25. INIT
+       25. INIT (Hỗ trợ Supabase redirect + Hash routing)
        ======================================================= */
-    window.addEventListener('DOMContentLoaded', () => {
+    window.addEventListener('DOMContentLoaded', async () => {
       applyTheme();
-      const hash = window.location.hash.replace('#', '');
-      if (hash && (hash === 'landing' || hash === 'auth' || ALL_TOOLS.some(t => t.id === hash))) {
+      const rawHash = window.location.hash || '';
+      const isAuthCallback =
+        rawHash.includes('access_token=') ||
+        rawHash.includes('refresh_token=') ||
+        rawHash.includes('error_description=') ||
+        rawHash.includes('type=recovery') ||
+        window.location.search.includes('code=');
+      isRecoveryFlow = rawHash.includes('type=recovery');
+
+      const hash = rawHash.replace('#', '');
+      if (!isAuthCallback && hash && (hash === 'landing' || hash === 'auth' || ALL_TOOLS.some(t => t.id === hash))) {
         AppState.route = hash;
       }
+
+      if (rawHash.includes('error_description=')) {
+        const params = new URLSearchParams(rawHash.replace(/^#/, ''));
+        const errDesc = params.get('error_description');
+        if (errDesc) showToast(decodeURIComponent(errDesc.replace(/\+/g, ' ')), 'error');
+      }
+
       renderApp();
+
+      const client = getSupabaseClient();
+      if (!client) return;
+
+      client.auth.onAuthStateChange((event, session) => {
+        setTimeout(async () => {
+          if (event === 'PASSWORD_RECOVERY') {
+            isRecoveryFlow = true;
+            await applySupabaseSession(session);
+            openResetPasswordModal();
+            return;
+          }
+          if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+            await applySupabaseSession(session);
+            if (!isRecoveryFlow && (isAuthCallback || AppState.route === 'auth')) {
+              if (window.location.search.includes('code=')) {
+                window.history.replaceState({}, document.title, window.location.pathname + '#dashboard');
+              } else {
+                window.location.hash = 'dashboard';
+              }
+              AppState.route = 'dashboard';
+              saveState();
+              renderApp();
+            }
+            return;
+          }
+          if (event === 'SIGNED_OUT') {
+            resetGuestUserState();
+            renderApp();
+          }
+        }, 0);
+      });
+
+      try {
+        const { data: { session } } = await client.auth.getSession();
+        if (session?.user) {
+          await applySupabaseSession(session);
+          if (isAuthCallback && !isRecoveryFlow) {
+            AppState.route = 'dashboard';
+            window.history.replaceState({}, document.title, window.location.pathname + '#dashboard');
+            saveState();
+          }
+          renderApp();
+        } else if (AppState.user.loggedIn || AppState.user.email === 'minhanh@simpleedu.vn') {
+          resetGuestUserState();
+          renderApp();
+        }
+      } catch (err) {
+        console.warn('Không thể khởi tạo phiên Supabase:', err);
+      }
     });
   </script>
 </body>
